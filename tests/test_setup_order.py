@@ -24,6 +24,7 @@ def _make_coordinator(lifetime_initialized: bool = True) -> MagicMock:
     coordinator.async_load_historical_data = AsyncMock()
     coordinator.async_initialize_lifetime = MagicMock(return_value="lifetime_init")
     coordinator.lifetime.async_load = AsyncMock()
+    coordinator.events.async_load = AsyncMock()
     coordinator.lifetime.initialized = lifetime_initialized
     return coordinator
 
@@ -130,6 +131,7 @@ def _bare_coordinator(mock_hass, mock_config_entry, api_data) -> OuraDataUpdateC
     coordinator._last_reconcile_day = None
     coordinator.lifetime = MagicMock(initialized=False)
     coordinator._lifetime_retry_days = None
+    coordinator.events = MagicMock()
     return coordinator
 
 
@@ -192,3 +194,38 @@ async def test_reconcile_poll_takes_state_from_regular_window(
     assert mock_import.await_args.args[1] is wide_data
     assert "readiness_score" not in result
     assert result["ring_battery_level"] == 50
+
+
+@pytest.mark.anyio
+async def test_poll_imports_intraday_history_from_the_widest_fetch(
+    mock_hass, mock_config_entry, mock_oura_api_data
+):
+    """The daily reconcile window feeds the hourly history; other polls feed their 1-day fetch."""
+    coordinator = _bare_coordinator(mock_hass, mock_config_entry, mock_oura_api_data)
+    wide_data = {"readiness": {"data": []}}
+    coordinator.api_client.async_get_data = AsyncMock(side_effect=[wide_data, mock_oura_api_data])
+
+    with patch("custom_components.oura.coordinator.async_import_statistics", new=AsyncMock()), \
+         patch("custom_components.oura.coordinator.async_import_history", new=AsyncMock()) as history:
+        await coordinator._async_update_data()
+        coordinator.api_client.async_get_data = AsyncMock(return_value=mock_oura_api_data)
+        await coordinator._async_update_data()
+
+    assert [c.args[2] for c in history.await_args_list] == [wide_data, mock_oura_api_data]
+    assert all(c.args[3] is coordinator.events for c in history.await_args_list)
+
+
+@pytest.mark.anyio
+async def test_failed_history_import_keeps_the_poll(
+    mock_hass, mock_config_entry, mock_oura_api_data
+):
+    coordinator = _bare_coordinator(mock_hass, mock_config_entry, mock_oura_api_data)
+    coordinator.mark_reconciled_today()
+
+    with patch(
+        "custom_components.oura.coordinator.async_import_history",
+        new=AsyncMock(side_effect=RuntimeError("recorder gone")),
+    ):
+        result = await coordinator._async_update_data()
+
+    assert result["ring_battery_level"] == 75

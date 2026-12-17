@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import logging
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,6 +22,8 @@ _LOGGER = logging.getLogger(__name__)
 
 _HEARTRATE_FAILED_MARKER = "_heartrate_fetch_failed"
 _MAX_RATE_LIMIT_WAIT_SECONDS = 30
+_BATTERY_LEAD = timedelta(hours=6)
+_BATTERY_MAX_RANGE = timedelta(days=30)
 
 API_ENDPOINTS: dict[str, str] = {
     "sleep": "_async_get_sleep",
@@ -45,6 +47,11 @@ API_ENDPOINTS: dict[str, str] = {
 }
 
 
+def _utc_param(moment: datetime) -> str:
+    """Format an aware datetime as an Oura UTC datetime parameter."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class OuraApiClient:
     """Oura API client."""
 
@@ -61,6 +68,10 @@ class OuraApiClient:
         if self._client_session is None:
             self._client_session = async_get_clientsession(self.hass)
         return self._client_session
+
+    def _local_start(self, day: date, hour: int = 0) -> datetime:
+        """Return the given hour of ``day`` in Home Assistant's time zone."""
+        return datetime.combine(day, time(hour), tzinfo=ZoneInfo(self.hass.config.time_zone))
 
     async def async_get_data(self, days_back: int = 1) -> dict[str, Any]:
         """Get data from Oura API.
@@ -138,11 +149,14 @@ class OuraApiClient:
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
         }
-        return await self._async_get_range(url, params)
+        result = await self._async_get_range(url, params)
+        result["coverage_start"] = self._local_start(start_date, 4)
+        return result
 
     async def _async_get_heartrate(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get heart rate data, following pagination and batching >30-day ranges."""
         url = f"{API_BASE_URL}/heartrate"
+        heartrate_coverage = datetime.combine(start_date, time(), tzinfo=UTC)
         days_range = (end_date - start_date).days
 
         if days_range > 30:
@@ -171,7 +185,7 @@ class OuraApiClient:
                         current_start, current_end, err,
                     )
                 current_start = current_end + timedelta(days=1)
-            result: dict[str, Any] = {"data": all_data}
+            result: dict[str, Any] = {"data": all_data, "coverage_start": heartrate_coverage}
             if had_outage:
                 result[_HEARTRATE_FAILED_MARKER] = True
             return result
@@ -182,7 +196,10 @@ class OuraApiClient:
             "fields": "timestamp,bpm",
         }
         try:
-            return {"data": await self._async_get_all_pages(url, params)}
+            return {
+                "data": await self._async_get_all_pages(url, params),
+                "coverage_start": heartrate_coverage,
+            }
         except OAuth2TokenRequestReauthError:
             raise
         except Exception as err:
@@ -207,6 +224,7 @@ class OuraApiClient:
             record for record in result["data"]
             if (record.get("day") or "") >= start_iso
         ]
+        result["coverage_start"] = self._local_start(start_date)
         return result
 
     async def _async_get_stress(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
@@ -301,31 +319,11 @@ class OuraApiClient:
 
     async def _async_get_workout(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get workout data."""
-        url = f"{API_BASE_URL}/workout"
-        params = {
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-        }
-        try:
-            return await self._async_get_range(url, params)
-        except ClientResponseError as err:
-            if err.status in (401, 403):
-                return {"data": []}
-            raise
+        return await self._async_get_event_range("workout", start_date, end_date)
 
     async def _async_get_session(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get session data."""
-        url = f"{API_BASE_URL}/session"
-        params = {
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-        }
-        try:
-            return await self._async_get_range(url, params)
-        except ClientResponseError as err:
-            if err.status in (401, 403):
-                return {"data": []}
-            raise
+        return await self._async_get_event_range("session", start_date, end_date)
 
     async def _async_get_tag(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get tag data."""
@@ -343,41 +341,34 @@ class OuraApiClient:
 
     async def _async_get_enhanced_tag(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get enhanced tag data."""
-        url = f"{API_BASE_URL}/enhanced_tag"
-        params = {
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-        }
-        try:
-            return await self._async_get_range(url, params)
-        except ClientResponseError as err:
-            if err.status in (401, 403):
-                return {"data": []}
-            raise
+        return await self._async_get_event_range("enhanced_tag", start_date, end_date)
 
     async def _async_get_rest_mode(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get rest mode period data."""
-        url = f"{API_BASE_URL}/rest_mode_period"
-        params = {
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-        }
-        try:
-            return await self._async_get_range(url, params)
-        except ClientResponseError as err:
-            if err.status in (401, 403):
-                return {"data": []}
-            raise
+        return await self._async_get_event_range("rest_mode_period", start_date, end_date)
 
     async def _async_get_ring_battery_level(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
-        """Get the latest ring battery level reading."""
+        """Get every ring battery sample of the range."""
         url = f"{API_BASE_URL}/ring_battery_level"
+        coverage = self._local_start(start_date)
+        window_start = coverage - _BATTERY_LEAD
+        end = self._local_start(end_date)
+        result: dict[str, Any] = {"data": []}
         try:
-            return await self._async_get(url, {"latest": "true"})
+            while window_start < end:
+                window_end = min(window_start + _BATTERY_MAX_RANGE, end)
+                params = {
+                    "start_datetime": _utc_param(window_start),
+                    "end_datetime": _utc_param(window_end),
+                }
+                result["data"].extend((await self._async_get_range(url, params))["data"])
+                window_start = window_end
         except ClientResponseError as err:
             if err.status in (401, 403, 404):
                 return {"data": []}
             raise
+        result["coverage_start"] = coverage
+        return result
 
     async def _async_get_ring_configuration(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
         """Get ring configuration (hardware type, firmware version, color, design, size)."""
@@ -401,6 +392,22 @@ class OuraApiClient:
                 break
             current_params = {"next_token": next_token}
         return all_data
+
+    async def _async_get_event_range(
+        self, path: str, start_date: datetime.date, end_date: datetime.date
+    ) -> dict[str, Any]:
+        """Fetch an optional day-filtered endpoint, with the local midnight its data covers from."""
+        try:
+            result = await self._async_get_range(
+                f"{API_BASE_URL}/{path}",
+                {"start_date": start_date.isoformat(), "end_date": end_date.isoformat()},
+            )
+        except ClientResponseError as err:
+            if err.status in (401, 403):
+                return {"data": []}
+            raise
+        result["coverage_start"] = self._local_start(start_date)
+        return result
 
     async def _async_get_range(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         """Fetch a date-range endpoint across all pages.
