@@ -319,6 +319,27 @@ class TestRingBatteryApiMethod:
         assert result["coverage_start"] == datetime(2026, 12, 16, tzinfo=ZoneInfo("Europe/Berlin"))
 
     @pytest.mark.anyio
+    async def test_ring_without_samples_in_the_range_reports_its_last_sample(self):
+        """A ring that has not synced for days keeps showing its last battery sample and sync time."""
+        from custom_components.oura.api import OuraApiClient
+
+        hass = MagicMock()
+        hass.config.time_zone = "UTC"
+        client = OuraApiClient(hass, MagicMock(), MagicMock())
+        last = {"timestamp": "2026-12-10T08:00:00.000Z", "level": 40, "charging": False, "in_charger": False}
+        client._async_get = AsyncMock(
+            side_effect=lambda url, params: {"data": [last]} if params.get("latest") == "true" else {"data": []}
+        )
+
+        data = {"ring_battery_level": await client._async_get_ring_battery_level(date(2026, 12, 16), date(2026, 12, 18))}
+        processed = {}
+        OuraDataUpdateCoordinator.__new__(OuraDataUpdateCoordinator)._process_ring_battery_level(data, processed)
+
+        assert processed["ring_battery_level"] == 40
+        assert processed["ring_last_sync"] == datetime(2026, 12, 10, 8, tzinfo=UTC)
+        assert processed["ring_battery_charging"] is False
+
+    @pytest.mark.anyio
     async def test_long_ranges_are_fetched_in_windows_of_at_most_30_days(self):
         """Oura rejects battery ranges longer than 30 days with HTTP 400."""
         from datetime import timedelta

@@ -348,7 +348,7 @@ class OuraApiClient:
         return await self._async_get_event_range("rest_mode_period", start_date, end_date)
 
     async def _async_get_ring_battery_level(self, start_date: datetime.date, end_date: datetime.date) -> dict[str, Any]:
-        """Get every ring battery sample of the range."""
+        """Get every ring battery sample of the range, or the newest sample when the ring has not synced in it."""
         url = f"{API_BASE_URL}/ring_battery_level"
         coverage = self._local_start(start_date)
         window_start = coverage - _BATTERY_LEAD
@@ -363,6 +363,8 @@ class OuraApiClient:
                 }
                 result["data"].extend((await self._async_get_range(url, params))["data"])
                 window_start = window_end
+            if not result["data"]:
+                result["data"] = (await self._async_get(url, {"latest": "true"})).get("data", [])
         except ClientResponseError as err:
             if err.status in (401, 403, 404):
                 return {"data": []}
